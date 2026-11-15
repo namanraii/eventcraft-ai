@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+from collections.abc import Iterator
+
 from fastapi.testclient import TestClient
 
 from main import create_app
@@ -111,3 +114,29 @@ def test_rate_limit_trips_on_the_api_only() -> None:
     assert third.status_code == 429
     assert third.json()["error"]["code"] == "rate_limited"
     assert third.headers["X-RateLimit-Remaining"] == "0"
+
+
+def _chunks(body: bytes, size: int = 4_096) -> Iterator[bytes]:
+    for start in range(0, len(body), size):
+        yield body[start : start + size]
+
+
+def test_chunked_body_without_content_length_is_still_capped(client: TestClient) -> None:
+    oversized = client.post(
+        "/api/v1/plan",
+        content=_chunks(b"{" + b"x" * 40_000),
+        headers={"content-type": "application/json"},
+    )
+    assert "content-length" not in {name.lower() for name in oversized.request.headers}
+    assert oversized.status_code == 413
+    assert oversized.json()["error"]["code"] == "payload_too_large"
+
+
+def test_small_chunked_body_reaches_the_planner(client: TestClient) -> None:
+    body = json.dumps(wedding_payload()).encode("utf-8")
+    response = client.post(
+        "/api/v1/plan",
+        content=_chunks(body, size=256),
+        headers={"content-type": "application/json"},
+    )
+    assert response.status_code == 200

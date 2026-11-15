@@ -226,32 +226,65 @@ class SecurityHeadersMiddleware:
 
 
 class BodySizeLimitMiddleware:
-    """Reject POST bodies whose ``Content-Length`` exceeds the configured cap."""
+    """Reject POST, PUT, and PATCH bodies larger than the configured cap.
+
+    A declared ``Content-Length`` above the cap is refused before the body is
+    read. A request without a usable ``Content-Length`` (for example a chunked
+    upload) is buffered up to the cap and refused as soon as it passes it, so
+    leaving the header off cannot bypass the limit.
+    """
 
     def __init__(self, app: ASGIApp, max_bytes: int) -> None:
         self.app = app
         self.max_bytes = max_bytes
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        """Reject a write whose Content-Length is above the configured cap."""
+        """Reject a write whose body is above the configured cap."""
         if scope["type"] != "http" or scope.get("method") not in {"POST", "PUT", "PATCH"}:
             await self.app(scope, receive, send)
             return
         length = _content_length(scope.get("headers", []))
-        if length is not None and length > self.max_bytes:
-            response = JSONResponse(
-                status_code=413,
-                content={
-                    "error": {
-                        "code": "payload_too_large",
-                        "message": "The request body is larger than this planner accepts.",
-                        "details": [f"limit_bytes={self.max_bytes}"],
-                    }
-                },
-            )
-            await response(scope, receive, send)
+        if length is not None:
+            if length > self.max_bytes:
+                await self._reject(scope, receive, send)
+                return
+            await self.app(scope, receive, send)
             return
-        await self.app(scope, receive, send)
+
+        buffered: list[Message] = []
+        received = 0
+        while True:
+            message = await receive()
+            buffered.append(message)
+            if message["type"] != "http.request":
+                break
+            received += len(message.get("body", b""))
+            if received > self.max_bytes:
+                await self._reject(scope, receive, send)
+                return
+            if not message.get("more_body", False):
+                break
+
+        async def replay() -> Message:
+            if buffered:
+                return buffered.pop(0)
+            return await receive()
+
+        await self.app(scope, replay, send)
+
+    async def _reject(self, scope: Scope, receive: Receive, send: Send) -> None:
+        """Send the 413 error body."""
+        response = JSONResponse(
+            status_code=413,
+            content={
+                "error": {
+                    "code": "payload_too_large",
+                    "message": "The request body is larger than this planner accepts.",
+                    "details": [f"limit_bytes={self.max_bytes}"],
+                }
+            },
+        )
+        await response(scope, receive, send)
 
 
 class RateLimitMiddleware(BaseHTTPMiddleware):
